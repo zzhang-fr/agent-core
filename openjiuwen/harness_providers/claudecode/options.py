@@ -132,12 +132,13 @@ def model_settings(
     return json.dumps({"env": flag_env})
 
 
-def _settings_with_env(base: str | None, injected: str) -> str:
+def _settings_with_env(base: str | None, injected: str, cwd: str | None) -> str:
     """Add the env of the ``injected`` settings to the configured ``base`` settings.
 
     ``base`` is the configured ``--settings`` value: a JSON object, or the path
-    of a file holding one. Every key of it is kept (hooks, permissions, ...);
-    the injected env is merged over its ``env``.
+    of a file holding one. A relative path is read from ``cwd``, the folder the
+    CLI starts in, where the CLI itself would read it. Every key of it is kept
+    (hooks, permissions, ...); the injected env is merged over its ``env``.
 
     Raises:
         ValueError: ``base`` is neither a JSON object nor a file holding one.
@@ -150,8 +151,9 @@ def _settings_with_env(base: str | None, injected: str) -> str:
         parsed = json.loads(text)
     except ValueError:
         parsed = None
-        if os.path.isfile(base):
-            with open(base, encoding="utf-8") as handle:
+        path = os.path.join(cwd or os.getcwd(), base)
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as handle:
                 text = handle.read()
             try:
                 parsed = json.loads(text)
@@ -366,7 +368,7 @@ def build_claude_options(
     endpoint_settings = model_settings(model, {**config.settings_env, **settings_env})
     if endpoint_settings is not None:
         # The configured settings keep their hooks and other keys; the endpoint env wins over theirs.
-        settings = _settings_with_env(config.settings, endpoint_settings)
+        settings = _settings_with_env(config.settings, endpoint_settings, cwd)
     return sdk.ClaudeAgentOptions(
         skills="all" if config.skills else None,
         setting_sources=["user", "project", "local"] if config.skills else None,

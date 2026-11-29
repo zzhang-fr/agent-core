@@ -1056,6 +1056,29 @@ def test_an_endpoint_keeps_the_settings_of_a_configured_file(
     assert settings == {"hooks": _HOOKS, "env": {"ANTHROPIC_BASE_URL": "https://models.example/anthropic"}}
 
 
+def test_an_endpoint_reads_a_relative_settings_file_from_the_session_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # The CLI starts in the session folder and would read the file there; the
+    # host's folder has a file of the same name that must not be read.
+    session, host = tmp_path / "session", tmp_path / "host"
+    session.mkdir()
+    host.mkdir()
+    (session / "settings.json").write_text(json.dumps({"hooks": _HOOKS}), encoding="utf-8")
+    (host / "settings.json").write_text(json.dumps({"permissions": {"allow": ["Bash"]}}), encoding="utf-8")
+    monkeypatch.chdir(host)
+    config = ClaudeCodeHarnessConfig.from_mapping({
+        "model": {"model": "glm-5", "api_key": "k-1"},
+        "settings": "settings.json",
+    })
+    sdk, _ = _install_fake_sdk(monkeypatch)
+    options = build_claude_options(
+        sdk=sdk, config=config, model=config.model, cwd=str(session), env={}, system_prompt="",
+        session_id=None, resume=None, mcp_servers={}, can_use_tool=None, stderr=None,
+    )
+    assert json.loads(options.settings) == {"hooks": _HOOKS, "env": {"ANTHROPIC_AUTH_TOKEN": "k-1"}}
+
+
 @pytest.mark.parametrize("configured", ["[1, 2]", "not json and no file"])
 def test_an_endpoint_refuses_settings_it_cannot_add_its_env_to(
     monkeypatch: pytest.MonkeyPatch, configured: str,
