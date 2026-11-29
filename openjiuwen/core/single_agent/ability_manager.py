@@ -1199,9 +1199,12 @@ class AbilityManager:
             mcp_server_name: Filter by MCP server name (optional)
 
         Returns:
-            List of ToolInfo objects for LLM. Tools are listed by name, so the
-            list does not depend on when each tool was registered and a
-            provider's prompt cache keeps matching it.
+            List of ToolInfo objects for LLM. Tool cards come first, by name
+            (``paid_search`` before ``free_search``), so their order does not
+            depend on when each was registered and a provider's prompt cache
+            keeps matching it. Workflows and agents follow in the order they
+            were registered, then MCP tools: servers in the order they were
+            added, each server's tools in the order the server lists them.
         """
         tool_infos: List[ToolInfo] = []
 
