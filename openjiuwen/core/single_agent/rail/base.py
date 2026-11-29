@@ -952,6 +952,10 @@ class AgentRail(ABC):
         removed and before ``uninit``. A rail clears here the async state it
         keeps in the agent, such as a prompt attachment, so that the agent's
         next request does not see it.
+
+        When it raises or is cancelled, ``unregister_rail`` still calls
+        ``uninit`` and then raises that error: the rail is already out of the
+        agent's registry and callbacks, so it is not retried.
         """
 
     # -- hook methods (override to activate) --

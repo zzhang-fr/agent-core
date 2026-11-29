@@ -2579,10 +2579,15 @@ class DeepAgent(BaseAgent):
             await self._react_agent.agent_callback_manager.unregister_rail(
                 rail, self._react_agent
             )
+        # uninit runs even when the release fails or is cancelled: the rail is
+        # already out of the registry and its callbacks, so nothing would run it
+        # later. The failure still reaches the caller.
         on_unregister = getattr(rail, "on_unregister", None)
-        if on_unregister is not None:
-            await on_unregister(self)
-        rail.uninit(self)
+        try:
+            if on_unregister is not None:
+                await on_unregister(self)
+        finally:
+            rail.uninit(self)
         return self
 
     def _new_extension_context(self, context: BuildContext | None) -> BuildContext:
