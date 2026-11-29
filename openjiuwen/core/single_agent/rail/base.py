@@ -824,6 +824,10 @@ class AgentCallbackContext:
         """Async context manager for before/after event pairs.
 
         Fires ``before`` on entry, ``after`` in finally block.
+        Once ``before`` has started, ``after`` fires however the
+        block ends, including when a ``before`` callback aborts:
+        a rail that set something up in ``before`` always sees
+        the end of the pair. The abort then propagates as usual.
         Automatically saves and restores ``self.inputs`` so
         that inner steps (model_call, tool_call) can freely
         overwrite it without affecting the after event.
@@ -833,24 +837,32 @@ class AgentCallbackContext:
             after: Event to fire on exit (always)
         """
         saved_inputs = self.inputs
-        await self.fire(before)
-        exc_to_raise = None
+        crossing_exc: Optional[BaseException] = None
         try:
+            await self.fire(before)
             yield self
         except Exception as exc:
-            exc_to_raise = exc
+            crossing_exc = exc
             self.exception = exc
+            raise
+        except BaseException as exc:
+            # A cancellation (CancelledError, GeneratorExit) crosses too.
+            crossing_exc = exc
             raise
         finally:
             self.inputs = saved_inputs
             try:
                 await self.fire(after)
             except Exception as callback_exc:
-                if exc_to_raise is not None:
+                # While an exception crosses the boundary, that exception reaches
+                # the caller and an after callback's failure is only logged. This
+                # holds for a cancellation too: an after callback's AbortError
+                # must not turn a cancelled invoke into a failed one.
+                if crossing_exc is not None:
                     logger.error(
                         f"{after.value} callback error "
                         f"(masking original "
-                        f"{type(exc_to_raise).__name__}): {callback_exc}",
+                        f"{type(crossing_exc).__name__}): {callback_exc}",
                         exc_info=True
                     )
                 else:
