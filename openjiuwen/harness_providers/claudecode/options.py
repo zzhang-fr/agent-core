@@ -132,6 +132,40 @@ def model_settings(
     return json.dumps({"env": flag_env})
 
 
+def _settings_with_env(base: str | None, injected: str) -> str:
+    """Add the env of the ``injected`` settings to the configured ``base`` settings.
+
+    ``base`` is the configured ``--settings`` value: a JSON object, or the path
+    of a file holding one. Every key of it is kept (hooks, permissions, ...);
+    the injected env is merged over its ``env``.
+
+    Raises:
+        ValueError: ``base`` is neither a JSON object nor a file holding one.
+    """
+    env = json.loads(injected)["env"]
+    if base is None or not base.strip():
+        return injected
+    text = base
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+        if os.path.isfile(base):
+            with open(base, encoding="utf-8") as handle:
+                text = handle.read()
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            "Claude settings must be a JSON object, or a file holding one, to take the model endpoint's env"
+        )
+    configured_env = parsed.get("env")
+    merged_env = {**(configured_env if isinstance(configured_env, dict) else {}), **env}
+    return json.dumps({**parsed, "env": merged_env})
+
+
 def claude_request_log_env(
     *,
     endpoint: str,
@@ -314,6 +348,8 @@ def build_claude_options(
 
     ``settings_env`` is merged over ``config.settings_env`` into the
     ``--settings`` env, for env the harness itself must pin above user settings.
+    That env and the model endpoint are merged into ``config.settings``, whose
+    other keys stay as configured.
 
     The prompt is led by the naming declaration for the session's MCP servers,
     so the tools the host names by their bare names resolve to the servers it
@@ -329,7 +365,8 @@ def build_claude_options(
     settings = config.settings
     endpoint_settings = model_settings(model, {**config.settings_env, **settings_env})
     if endpoint_settings is not None:
-        settings = endpoint_settings
+        # The configured settings keep their hooks and other keys; the endpoint env wins over theirs.
+        settings = _settings_with_env(config.settings, endpoint_settings)
     return sdk.ClaudeAgentOptions(
         skills="all" if config.skills else None,
         setting_sources=["user", "project", "local"] if config.skills else None,

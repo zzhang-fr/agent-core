@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -999,6 +1001,77 @@ def test_builtin_model_and_effort_flow_to_options(monkeypatch: pytest.MonkeyPatc
     card = ClaudeCodeHarnessProvider().card
     assert card.supports(HarnessCapability.MODEL_SELECTION)
     assert card.supports(HarnessCapability.MODEL_DISCOVERY)
+
+
+def _options_with(monkeypatch: pytest.MonkeyPatch, config: ClaudeCodeHarnessConfig, **kwargs: Any) -> Any:
+    sdk, _ = _install_fake_sdk(monkeypatch)
+    return build_claude_options(
+        sdk=sdk,
+        config=config,
+        model=config.model,
+        cwd=None,
+        env={},
+        system_prompt="",
+        session_id=None,
+        resume=None,
+        mcp_servers={},
+        can_use_tool=None,
+        stderr=None,
+        **kwargs,
+    )
+
+
+_HOOKS = {"PreToolUse": [{"hooks": [{"type": "http", "url": "http://127.0.0.1:1/hook"}]}]}
+
+
+def test_an_endpoint_keeps_the_configured_settings_and_their_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = ClaudeCodeHarnessConfig.from_mapping({
+        "model": {"model": "glm-5", "api_base": "https://models.example/anthropic", "api_key": "k-1"},
+        "settings": json.dumps({"hooks": _HOOKS, "env": {"KEEP": "1", "ANTHROPIC_BASE_URL": "https://old"}}),
+        "settings_env": {"PINNED": "a"},
+    })
+    options = _options_with(monkeypatch, config, settings_env={"HARNESS": "b"})
+
+    settings = json.loads(options.settings)
+    assert settings["hooks"] == _HOOKS
+    assert settings["env"] == {
+        "KEEP": "1",
+        "ANTHROPIC_BASE_URL": "https://models.example/anthropic",
+        "ANTHROPIC_AUTH_TOKEN": "k-1",
+        "PINNED": "a",
+        "HARNESS": "b",
+    }
+
+
+def test_an_endpoint_keeps_the_settings_of_a_configured_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"hooks": _HOOKS}), encoding="utf-8")
+    config = ClaudeCodeHarnessConfig.from_mapping({
+        "model": {"model": "glm-5", "api_base": "https://models.example/anthropic"},
+        "settings": str(path),
+    })
+    settings = json.loads(_options_with(monkeypatch, config).settings)
+    assert settings == {"hooks": _HOOKS, "env": {"ANTHROPIC_BASE_URL": "https://models.example/anthropic"}}
+
+
+@pytest.mark.parametrize("configured", ["[1, 2]", "not json and no file"])
+def test_an_endpoint_refuses_settings_it_cannot_add_its_env_to(
+    monkeypatch: pytest.MonkeyPatch, configured: str,
+) -> None:
+    config = ClaudeCodeHarnessConfig.from_mapping({
+        "model": {"model": "glm-5", "api_key": "k-1"},
+        "settings": configured,
+    })
+    with pytest.raises(ValueError, match="model endpoint"):
+        _options_with(monkeypatch, config)
+
+
+def test_settings_without_an_endpoint_reach_the_cli_as_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    configured = json.dumps({"hooks": _HOOKS})
+    options = _options_with(monkeypatch, ClaudeCodeHarnessConfig.from_mapping({"settings": configured}))
+    assert options.settings == configured
 
 
 def test_the_prompt_states_how_this_cli_names_an_mcp_tool(monkeypatch: pytest.MonkeyPatch) -> None:
