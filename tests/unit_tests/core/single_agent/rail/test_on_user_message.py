@@ -10,11 +10,17 @@ rewrite or drop, so it can no longer be located by position.
 
 from __future__ import annotations
 
+import os
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig, UserMessage
+from openjiuwen.core.foundation.store.kv import ShelveStore
+from openjiuwen.core.session.checkpointer import CheckpointerFactory
+from openjiuwen.core.session.checkpointer.persistence import PersistenceCheckpointer
+from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.rail.base import (
     EVENT_METHOD_MAP,
     AgentCallbackContext,
@@ -22,6 +28,7 @@ from openjiuwen.core.single_agent.rail.base import (
     AgentRail,
     UserMessageInputs,
 )
+from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response
 
 
 class _EditingRail(AgentRail):
@@ -105,3 +112,108 @@ def test_each_inputs_object_gets_its_own_part_list() -> None:
     first = UserMessageInputs()
     first.parts.append("leaked")
     assert UserMessageInputs().parts == []
+
+
+# ---------------------------------------------------------------------------
+# Adding context to the conversation through ctx.context.add_messages
+# ---------------------------------------------------------------------------
+
+_ITEM_KEY = "test_rail_item"
+
+
+class _ContextRail(AgentRail):
+    """Rail that adds one context message to each new round, as a plugin does.
+
+    It records what it read back from the history, so a test can see that the
+    message it added in an earlier round is still there after a restart.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kept: list[list[Any]] = []
+        self.earlier: list[list[str]] = []
+
+    async def on_user_message(self, ctx: AgentCallbackContext) -> None:
+        if ctx.inputs.source != "query":
+            return
+        self.earlier.append([
+            message.metadata[_ITEM_KEY]
+            for message in ctx.context.get_messages()
+            if _ITEM_KEY in (message.metadata or {})
+        ])
+        item = f"item for {ctx.inputs.parts[0]}"
+        self.kept.append(await ctx.context.add_messages(
+            UserMessage(content=f"context: {item}", metadata={_ITEM_KEY: item}),
+        ))
+
+
+def _agent() -> ReActAgent:
+    os.environ.setdefault("LLM_SSL_VERIFY", "false")
+    config = ReActAgentConfig(
+        model_config_obj=ModelRequestConfig(model="gpt-3.5-turbo"),
+        model_client_config=ModelClientConfig(
+            client_provider="OpenAI", api_key="mock_key", api_base="mock_url", timeout=30, verify_ssl=False
+        ),
+        prompt_template=[{"role": "system", "content": "system prompt"}],
+    )
+    return ReActAgent(card=AgentCard(id="context_rail_agent", description="rail context")).configure(config)
+
+
+async def _round(store_path: str, query: str) -> tuple[_ContextRail, list[Any]]:
+    """One round on a fresh agent and a fresh checkpointer over the same store.
+
+    A fresh agent, context engine and checkpointer is what a worker restart
+    leaves: the round reads the conversation back from the store alone.
+    """
+    CheckpointerFactory.set_default_checkpointer(PersistenceCheckpointer(ShelveStore(store_path)))
+    agent = _agent()
+    rail = _ContextRail()
+    await agent.register_rail(rail)
+    llm = MockLLMModel()
+    llm.set_responses([create_text_response(f"answer to {query}")])
+    with patch.object(agent, "_get_llm", return_value=llm):
+        await agent.invoke({"query": query, "conversation_id": "rail-context-session"})
+    return rail, llm.call_history[-1]
+
+
+@pytest.fixture
+def store_path(tmp_path):
+    previous = CheckpointerFactory.get_checkpointer()
+    yield str(tmp_path / "checkpoints")
+    CheckpointerFactory.set_default_checkpointer(previous)
+
+
+def _shape(messages: list[Any]) -> list[tuple[str, str]]:
+    return [(message.role, message.content) for message in messages]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_a_message_added_in_on_user_message_lands_before_the_rounds_user_message(store_path) -> None:
+    rail, request = await _round(store_path, "first question")
+
+    assert _shape(request) == [
+        ("system", "system prompt"),
+        ("user", "context: item for first question"),
+        ("user", "first question"),
+    ]
+    ((kept,),) = rail.kept
+    assert kept.metadata[_ITEM_KEY] == "item for first question"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_a_message_added_in_on_user_message_survives_a_restart(store_path) -> None:
+    await _round(store_path, "first question")
+
+    rail, request = await _round(store_path, "second question")
+
+    assert _shape(request) == [
+        ("system", "system prompt"),
+        ("user", "context: item for first question"),
+        ("user", "first question"),
+        ("assistant", "answer to first question"),
+        ("user", "context: item for second question"),
+        ("user", "second question"),
+    ]
+    assert rail.earlier == [["item for first question"]], "the rail reads its earlier item and metadata back"
