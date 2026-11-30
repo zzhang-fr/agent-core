@@ -21,6 +21,9 @@ from openjiuwen.core.foundation.llm import (
     ModelClientConfig,
     ModelRequestConfig,
     ProviderType,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
 )
 from openjiuwen.core.foundation.llm.request_context import disabled_thinking_fallback_scope
 from openjiuwen.core.foundation.llm.schema.config import LLMAuthMode
@@ -378,6 +381,49 @@ class TestMidConversationSystemSupport:
         # Anthropic requires non-empty content for tool_result; should be padded
         assert tool_result["content"] == [{"type": "text", "text": ""}]
 
+    def test_an_answer_with_no_text_and_no_tool_call_is_left_out(self):
+        # The model may answer a tool result with nothing; the API refuses an
+        # empty text block, so the answer is left out of the request.
+        _, messages = _convert_message_schemas([
+            {"role": "user", "content": "look it up"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "t1", "type": "function",
+                "function": {"name": "search", "arguments": "{}"},
+            }]},
+            {"role": "tool", "tool_call_id": "t1", "content": "r1"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "and now?"},
+        ])
+        assert [m["role"] for m in messages] == ["user", "assistant", "user", "user"]
+        assert messages[2]["content"][0]["type"] == "tool_result"
+        assert messages[3]["content"] == [{"type": "text", "text": "and now?"}]
+
+    @pytest.mark.parametrize("content", [None, "", "  \n", [{"type": "text", "text": ""}]])
+    def test_a_blank_answer_is_left_out(self, content):
+        _, messages = _convert_message_schemas([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": content},
+        ])
+        assert messages == [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+
+    def test_a_replayed_answer_of_one_empty_text_block_is_left_out(self):
+        _, messages = _convert_message_schemas([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "metadata": {
+                _ANTHROPIC_CONTENT_BLOCKS_METADATA_KEY: [{"type": "text", "text": ""}],
+            }},
+        ])
+        assert messages == [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+
+    def test_a_blank_text_block_beside_a_tool_call_is_left_out(self):
+        tool_use = {"type": "tool_use", "id": "t1", "name": "search", "input": {}}
+        _, messages = _convert_message_schemas([{
+            "role": "assistant", "content": "", "metadata": {
+                _ANTHROPIC_CONTENT_BLOCKS_METADATA_KEY: [{"type": "text", "text": ""}, tool_use],
+            },
+        }])
+        assert messages == [{"role": "assistant", "content": [tool_use]}]
+
     def test_unknown_role_treated_as_user(self):
         _, messages = _convert_message_schemas([
             {"role": "developer", "content": "note"},
@@ -709,6 +755,54 @@ async def test_invoke_retries_disabled_thinking_within_compatibility_scope(monke
     assert retry == {key: value for key, value in first.items() if key not in {"thinking", "enable_thinking"}}
     assert cache_hit == retry
     assert ordinary_call == first
+
+
+@pytest.mark.asyncio
+async def test_invoke_after_an_empty_answer_sends_no_empty_text_block(monkeypatch) -> None:
+    anthropic = pytest.importorskip("anthropic")
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        for message in body["messages"]:
+            for block in message["content"]:
+                if block.get("type") == "text" and not block["text"].strip():
+                    # What the Messages API answers to an empty text block.
+                    return httpx.Response(400, json={"type": "error", "error": {
+                        "type": "invalid_request_error",
+                        "message": "messages: text content blocks must be non-empty",
+                    }})
+        return httpx.Response(200, json={
+            "id": "msg-1",
+            "type": "message",
+            "role": "assistant",
+            "model": body["model"],
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 2, "output_tokens": 1},
+        })
+
+    history = [
+        UserMessage(content="look it up"),
+        AssistantMessage(content="", tool_calls=[
+            ToolCall(id="t1", type="function", name="search", arguments="{}"),
+        ]),
+        ToolMessage(content="r1", tool_call_id="t1"),
+        AssistantMessage(content=""),
+        UserMessage(content="and now?"),
+    ]
+    client = _make_client()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http_client:
+        sdk = anthropic.AsyncAnthropic(
+            base_url="https://mock.example.invalid", api_key="mock-key",
+            http_client=http_client, max_retries=0,
+        )
+        monkeypatch.setattr(client, "_create_async_anthropic_client", lambda **_: sdk)
+        result = await client.invoke(history, max_tokens=16)
+
+    assert result.content == "ok"
+    assert [m["role"] for m in requests[-1]["messages"]] == ["user", "assistant", "user", "user"]
 
 
 @pytest.mark.asyncio

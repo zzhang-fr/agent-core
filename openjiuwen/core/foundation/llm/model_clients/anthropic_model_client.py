@@ -316,6 +316,15 @@ def _content_to_blocks(content: Any) -> List[dict]:
     return [{"type": "text", "text": str(content)}]
 
 
+def _is_blank_text_block(block: Any) -> bool:
+    """True for a text block whose text is empty or only whitespace."""
+    return (
+        isinstance(block, Mapping)
+        and block.get("type") == "text"
+        and not str(block.get("text") or "").strip()
+    )
+
+
 def _mark_cache_control(blocks: List[dict], ttl: str) -> None:
     """Attach ``cache_control`` (5m or 1h ephemeral) to the LAST block.
 
@@ -483,12 +492,20 @@ def _convert_message_schemas(
         _flush_tool_results()
 
         if role == "assistant":
+            # The Messages API refuses a text block with no text, so a blank
+            # text block is left out, and an answer with nothing else (no
+            # text, no tool call) is left out of the request.
             preserved_blocks = _preserved_content_blocks(msg)
             if preserved_blocks:
-                out.append({"role": "assistant", "content": preserved_blocks})
+                preserved_blocks = [b for b in preserved_blocks if not _is_blank_text_block(b)]
+                if preserved_blocks:
+                    out.append({"role": "assistant", "content": preserved_blocks})
                 continue
 
-            blocks = _content_to_blocks(msg.get("content", ""))
+            blocks = [
+                b for b in _content_to_blocks(msg.get("content", ""))
+                if not _is_blank_text_block(b)
+            ]
             tool_calls = msg.get("tool_calls") or []
             for tc in tool_calls:
                 fn = tc.get("function", {}) if isinstance(tc, dict) else {}
@@ -503,9 +520,8 @@ def _convert_message_schemas(
                     "name": fn.get("name", ""),
                     "input": args_obj,
                 })
-            if not blocks:
-                blocks = [{"type": "text", "text": ""}]
-            out.append({"role": "assistant", "content": blocks})
+            if blocks:
+                out.append({"role": "assistant", "content": blocks})
             continue
 
         # user role (or anything else we don't recognize -> treat as user)
