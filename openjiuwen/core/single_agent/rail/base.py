@@ -989,8 +989,26 @@ class AgentRail(ABC):
     ) -> None:
         """Called before one consumed input is written into the conversation.
 
-        ``ctx.inputs`` is a :class:`UserMessageInputs`; rails may rewrite
-        ``ctx.inputs.message.content`` in place.
+        ``ctx.inputs`` is a :class:`UserMessageInputs`; rails may edit
+        ``ctx.inputs.parts`` in place.
+
+        A rail may also add context to the conversation here with
+        ``await ctx.context.add_messages(...)``. This is supported for any
+        rail, including a third-party one. A message added this way:
+
+        - lands after every earlier message and before the message the
+          inputs are joined into (and before the prompt attachments the
+          agent writes with it), so the history stays append-only;
+        - stays in the session's history, with its ``metadata``, and is
+          saved and restored with the session, so it is still there after
+          the agent is created again;
+        - passes through the context's add processors, like every message
+          added to the context; ``add_messages`` returns the messages they
+          kept.
+
+        ``ctx.inputs.source`` tells a new round (``"query"``) from steering
+        and a resumed interrupt. A rail that adds context once per round
+        checks it.
         """
         pass
 
